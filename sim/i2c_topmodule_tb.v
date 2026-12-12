@@ -19,10 +19,12 @@
 // 
 //////////////////////////////////////////////////////////////////////////////////
 
+
 module i2c_topmodule_tb;
 
     reg clk;
     reg rst;
+
     reg scl_master;
     reg sda_master_low;
 
@@ -35,8 +37,11 @@ module i2c_topmodule_tb;
     tri1 sda;
 
     integer errors;
-    reg data_received;
-    reg [7:0] read_data;
+    integer rx_valid_count;
+    integer previous_rx_count;
+    integer timeout;
+
+    reg [7:0] read_value;
 
     assign sda = sda_master_low ? 1'b0 : 1'bz;
 
@@ -51,259 +56,314 @@ module i2c_topmodule_tb;
         .rx_valid(rx_valid)
     );
 
-    initial begin
-        clk = 0;
-        forever #10 clk = ~clk;
-    end
+    // 50 MHz FPGA clock
+    always #10 clk = ~clk;
 
+    // Count rx_valid pulses
     always @(posedge clk) begin
-        if (rx_valid) begin
-            data_received = 1;
-
-            if (rx_data == 8'h53)
-                $display("WRITE DATA PASSED: %h", rx_data);
-            else begin
-                $display("WRITE DATA FAILED: %h", rx_data);
-                errors = errors + 1;
-            end
-        end
+        if (!rst)
+            rx_valid_count = 0;
+        else if (rx_valid)
+            rx_valid_count = rx_valid_count + 1;
     end
 
+    // I2C START condition
     task i2c_start;
         begin
-            scl_master = 1;
-            sda_master_low = 0;
-            #100;
-            sda_master_low = 1;
-            #100;
-            scl_master = 0;
-            #100;
+            scl_master = 1'b1;
+            sda_master_low = 1'b0;
+            #2000;
+
+            sda_master_low = 1'b1;
+            #2000;
+
+            scl_master = 1'b0;
+            #2000;
         end
     endtask
 
+    // I2C STOP condition
     task i2c_stop;
         begin
-            scl_master = 0;
-            sda_master_low = 1;
-            #5000;
-            scl_master = 1;
-            #5000;
-            sda_master_low = 0;
-            #5000;
+            scl_master = 1'b0;
+            sda_master_low = 1'b1;
+            #2000;
+
+            scl_master = 1'b1;
+            #2000;
+
+            sda_master_low = 1'b0;
+            #2000;
         end
     endtask
 
+    // Send one bit
     task i2c_send_bit;
-        input reg bit_value;
+        input bit_value;
         begin
-            scl_master = 0;
-            sda_master_low = (bit_value == 1'b0);
-            #5000;
-            scl_master = 1;
-            #5000;
+            scl_master = 1'b0;
+            sda_master_low = ~bit_value;
+            #2000;
+
+            scl_master = 1'b1;
+            #2000;
         end
     endtask
 
+    // Send one byte, MSB first
     task i2c_send_byte;
         input [7:0] data;
         integer i;
         begin
             for (i = 7; i >= 0; i = i - 1)
                 i2c_send_bit(data[i]);
+
+            sda_master_low = 1'b0;
         end
     endtask
 
+    // Check slave ACK
     task check_slave_ack;
         begin
-            scl_master = 0;
-            sda_master_low = 0;
-            #5000;
+            scl_master = 1'b0;
+            sda_master_low = 1'b0;
+            #2000;
 
-            scl_master = 1;
-            #200;
+            scl_master = 1'b1;
+            #2000;
 
-            if (sda === 1'b0)
-                $display("SLAVE ACK PASSED");
-            else begin
-                $display("SLAVE ACK FAILED");
+            if (sda !== 1'b0) begin
+                $display("FAIL: Slave ACK not received");
                 errors = errors + 1;
             end
+            else begin
+                $display("PASS: Slave ACK received");
+            end
 
-            #4800;
-            scl_master = 0;
-            #5000;
+            scl_master = 1'b0;
+            #2000;
         end
     endtask
 
+    // Check slave NACK
     task check_slave_nack;
         begin
-            scl_master = 0;
-            sda_master_low = 0;
-            #5000;
+            scl_master = 1'b0;
+            sda_master_low = 1'b0;
+            #2000;
 
-            scl_master = 1;
-            #200;
+            scl_master = 1'b1;
+            #2000;
 
-            if (sda === 1'b1)
-                $display("SLAVE NACK PASSED");
-            else begin
-                $display("SLAVE NACK FAILED");
+            if (sda !== 1'b1) begin
+                $display("FAIL: Slave NACK not received");
                 errors = errors + 1;
             end
+            else begin
+                $display("PASS: Slave NACK received");
+            end
 
-            #4800;
-            scl_master = 0;
-            #5000;
+            scl_master = 1'b0;
+            #2000;
         end
     endtask
 
+    // Wait for a new rx_valid pulse
+    task wait_rx_valid;
+        input integer old_count;
+        begin
+            timeout = 0;
+
+            while ((rx_valid_count == old_count) &&
+                   (timeout < 100)) begin
+                @(posedge clk);
+                timeout = timeout + 1;
+            end
+
+            if (rx_valid_count > old_count)
+                $display("PASS: rx_valid asserted");
+            else begin
+                $display("FAIL: rx_valid was not asserted");
+                errors = errors + 1;
+            end
+        end
+    endtask
+
+    // Read one byte from slave, MSB first
     task i2c_read_byte;
         output [7:0] data;
         integer i;
         begin
             data = 8'h00;
+            sda_master_low = 1'b0;
 
             for (i = 7; i >= 0; i = i - 1) begin
-                scl_master = 0;
-                sda_master_low = 0;
-                #5000;
+                scl_master = 1'b1;
+                #2000;
 
-                scl_master = 1;
-                #200;
                 data[i] = sda;
-                #4800;
+
+                scl_master = 1'b0;
+                #2000;
             end
-
-            scl_master = 0;
-            #5000;
         end
     endtask
 
+    // Master ACK/NACK
+    // 0 = ACK, 1 = NACK
     task master_response;
-        input reg ack_value;
+        input response;
         begin
-            scl_master = 0;
-            sda_master_low = (ack_value == 1'b0);
-            #5000;
+            scl_master = 1'b0;
+            sda_master_low = ~response;
+            #2000;
 
-            scl_master = 1;
-            #5000;
+            scl_master = 1'b1;
+            #2000;
 
-            scl_master = 0;
-            sda_master_low = 0;
-            #5000;
+            scl_master = 1'b0;
+            #2000;
+
+            sda_master_low = 1'b0;
         end
     endtask
+
 
     initial begin
-        errors = 0;
-        data_received = 0;
-        read_data = 0;
 
-        rst = 0;
-        scl_master = 1;
-        sda_master_low = 0;
+        clk = 1'b0;
+        rst = 1'b0;
+
+        scl_master = 1'b1;
+        sda_master_low = 1'b0;
 
         slave_addr = 7'h42;
         tx_data = 8'hA5;
 
+        errors = 0;
+        rx_valid_count = 0;
+        previous_rx_count = 0;
+
+        // Reset
         #200;
-        rst = 1;
-        #500;
+        rst = 1'b1;
+        #2000;
 
-        $display("--------------------------------");
-        $display("TEST 1: SDA PULL-UP");
-
-        if (sda === 1'b1)
-            $display("SDA PULL-UP PASSED");
+        // Test 1: SDA pull-up
+        if (sda === 1'b1) begin
+            $display("PASS: SDA pull-up check");
+        end
         else begin
-            $display("SDA PULL-UP FAILED");
+            $display("FAIL: SDA pull-up check");
             errors = errors + 1;
         end
 
-        #5000;
-
-        $display("--------------------------------");
-        $display("TEST 2: WRITE OPERATION");
+        // Test 2: I2C write operation
+        $display("\nTest: I2C write operation");
 
         i2c_start();
 
-        i2c_send_byte({slave_addr, 1'b0});
+        i2c_send_byte(8'h84);
         check_slave_ack();
+
+        previous_rx_count = rx_valid_count;
 
         i2c_send_byte(8'h53);
-        check_slave_ack();
+        wait_rx_valid(previous_rx_count);
 
-        #1000;
-
-        if (data_received)
-            $display("WRITE OPERATION PASSED");
+        if (rx_data == 8'h53) begin
+            $display("PASS: Received data is 0x53");
+        end
         else begin
-            $display("WRITE OPERATION FAILED: NO DATA RECEIVED");
+            $display("FAIL: Received data is 0x%h", rx_data);
             errors = errors + 1;
         end
 
-        i2c_stop();
-        #5000;
+        if (rx_valid_count == 1) begin
+            $display("PASS: rx_valid asserted once");
+        end
+        else begin
+            $display("FAIL: rx_valid count is %0d",
+                     rx_valid_count);
+            errors = errors + 1;
+        end
 
-        $display("--------------------------------");
-        $display("TEST 3: WRONG ADDRESS");
+        check_slave_ack();
+        i2c_stop();
+
+        // Test 3: Wrong slave address
+        $display("\nTest: Wrong slave address");
 
         i2c_start();
 
-        i2c_send_byte({7'h25, 1'b0});
+        i2c_send_byte(8'h4A);
         check_slave_nack();
 
         i2c_stop();
-        #5000;
 
-        $display("--------------------------------");
-        $display("TEST 4: READ OPERATION");
+        // Test 4: I2C read operation
+        $display("\nTest: I2C read operation");
 
         i2c_start();
 
-        i2c_send_byte({slave_addr, 1'b1});
+        i2c_send_byte(8'h85);
         check_slave_ack();
 
-        i2c_read_byte(read_data);
+        i2c_read_byte(read_value);
 
-        $display("DATA RECEIVED FROM SLAVE: %h", read_data);
-
-        if (read_data == 8'hA5)
-            $display("READ DATA PASSED");
+        if (read_value == 8'hA5) begin
+            $display("PASS: Transmitted data is 0xA5");
+        end
         else begin
-            $display("READ DATA FAILED");
+            $display("FAIL: Transmitted data is 0x%h",
+                     read_value);
             errors = errors + 1;
         end
 
-        $display("--------------------------------");
-        $display("TEST 5: MASTER ACK");
+        // Test 5: Master ACK
+        $display("\nTest: Master ACK");
 
         master_response(1'b0);
 
-        $display("MASTER ACK SENT");
+        $display("PASS: Master ACK signal generated");
 
-        $display("--------------------------------");
-        $display("TEST 6: MASTER NACK");
+        // Test 6: Master NACK
+        $display("\nTest: Master NACK");
 
         master_response(1'b1);
 
-        $display("MASTER NACK SENT");
+        $display("PASS: Master NACK signal generated");
 
         i2c_stop();
 
-        #10000;
+        // Test 7: Reset recovery
+        $display("\nTest: Reset recovery");
 
-        $display("--------------------------------");
+        rst = 1'b0;
+        #200;
+
+        rst = 1'b1;
+        #2000;
+
+        if (sda === 1'b1) begin
+            $display("PASS: SDA released after reset");
+        end
+        else begin
+            $display("FAIL: SDA not released after reset");
+            errors = errors + 1;
+        end
+
+        // Final result
+        $display("\nTotal errors: %0d", errors);
 
         if (errors == 0)
-            $display("ALL TESTS PASSED");
+            $display("TESTBENCH PASSED");
         else
-            $display("TESTS FINISHED WITH %0d ERRORS", errors);
+            $display("TESTBENCH FAILED");
 
-        $display("--------------------------------");
-
+        #2000;
         $finish;
+
     end
 
 endmodule
